@@ -1,0 +1,3 @@
+if(CONFIG_SHIELD_KILROY_DONGLE AND CONFIG_USB_CDC_ACM AND CONFIG_ZMK_DISPLAY)
+    target_sources(app PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/codex_notification.c)
+endif()
