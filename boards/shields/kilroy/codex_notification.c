@@ -9,6 +9,11 @@
 #include <zmk/activity.h>
 #include <zmk/display.h>
 
+#if IS_ENABLED(CONFIG_ZMK_BLE)
+#include <zephyr/bluetooth/gatt.h>
+#include <zmk/ble.h>
+#endif
+
 #define LABEL_LEN 96
 #define FRAME_MS 220
 #define PREFIX "CDX1 "
@@ -167,31 +172,74 @@ static void render(struct k_work *work) {
                                 K_MSEC(MIN(interval, expires - now)));
 }
 
-// Each frame is "CDX1 sss label\n". The host prepends a newline to recover
-// from an incomplete write. Reject overlong or non-printable frames in full.
-static void accept_line(const char *line, size_t length) {
+// Both transports deliver the same payload. USB removes its newline framing first.
+static bool accept_line(const char *line, size_t length) {
     const size_t digits = sizeof(PREFIX) - 1;
     const size_t label = digits + 4;
-    if (length <= label || memcmp(line, PREFIX, digits) || line[label - 1] != ' ') {
-        return;
+    if (length <= label || length >= LINE_SIZE || memcmp(line, PREFIX, digits) ||
+        line[label - 1] != ' ') {
+        return false;
     }
     struct notification next = {0};
     for (size_t i = digits; i < digits + 3; i++) {
         if (line[i] < '0' || line[i] > '9') {
-            return;
+            return false;
         }
         next.seconds = next.seconds * 10 + (line[i] - '0');
     }
     if (!next.seconds || next.seconds > 300 || !zmk_display_is_initialized()) {
-        return;
+        return false;
+    }
+    for (size_t i = label; i < length; i++) {
+        if ((uint8_t)line[i] < ' ' || (uint8_t)line[i] > '~') {
+            return false;
+        }
     }
     memcpy(next.label, line + label, length - label);
     k_spinlock_key_t key = k_spin_lock(&pending_lock);
     pending = next;
     k_spin_unlock(&pending_lock, key);
     k_work_reschedule_for_queue(zmk_display_work_q(), &animation, K_NO_WAIT);
+    return true;
 }
 
+#if IS_ENABLED(CONFIG_ZMK_BLE)
+#define CODEX_UUID(last) BT_UUID_DECLARE_128(\
+    BT_UUID_128_ENCODE(0xab7ca930, 0x7142, 0x48ae, 0xb15b, last))
+
+static ssize_t write_notification(struct bt_conn *conn, const struct bt_gatt_attr *attr,
+                                  const void *buf, uint16_t len, uint16_t offset, uint8_t flags) {
+    struct bt_conn_info info;
+    if (bt_conn_get_info(conn, &info) || info.role != BT_CONN_ROLE_PERIPHERAL ||
+        bt_addr_le_cmp(bt_conn_get_dst(conn), zmk_ble_active_profile_addr()) != 0) {
+        return BT_GATT_ERR(BT_ATT_ERR_AUTHORIZATION);
+    }
+    if (offset + len >= LINE_SIZE) {
+        return BT_GATT_ERR(BT_ATT_ERR_INVALID_ATTRIBUTE_LEN);
+    }
+    // Zephyr reassembles prepared writes and calls us once on execute.
+    if (flags & BT_GATT_WRITE_FLAG_PREPARE) {
+        return 0;
+    }
+    if (offset) {
+        return BT_GATT_ERR(BT_ATT_ERR_INVALID_OFFSET);
+    }
+    if ((flags & BT_GATT_WRITE_FLAG_CMD) || !accept_line(buf, len)) {
+        return BT_GATT_ERR(BT_ATT_ERR_VALUE_NOT_ALLOWED);
+    }
+    return len;
+}
+
+static struct bt_gatt_cep notification_cep = {.properties = BT_GATT_CEP_RELIABLE_WRITE};
+
+BT_GATT_SERVICE_DEFINE(kilroy_notifications,
+    BT_GATT_PRIMARY_SERVICE(CODEX_UUID(0xa482b571f31c)),
+    BT_GATT_CHARACTERISTIC(CODEX_UUID(0xa482b571f31d), BT_GATT_CHRC_WRITE | BT_GATT_CHRC_EXT_PROP,
+        BT_GATT_PERM_WRITE_ENCRYPT | BT_GATT_PERM_PREPARE_WRITE, NULL, write_notification, NULL),
+    BT_GATT_CEP(&notification_cep));
+#endif
+
+#if IS_ENABLED(CONFIG_USB_CDC_ACM)
 static void receive(const struct device *uart, void *unused) {
     static char line[LINE_SIZE - 1];
     static size_t length;
@@ -231,3 +279,4 @@ static int notification_init(void) {
 }
 
 SYS_INIT(notification_init, APPLICATION, CONFIG_APPLICATION_INIT_PRIORITY);
+#endif
